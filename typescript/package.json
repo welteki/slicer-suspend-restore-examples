@@ -1,0 +1,8 @@
+{
+  "name": "suspend-restore-demo-ts",
+  "version": "1.0.0",
+  "type": "module",
+  "dependencies": {
+    "@slicervm/sdk": "^0.1.7"
+  }
+}
