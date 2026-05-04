@@ -17,16 +17,16 @@ const (
 
 func main() {
 	log.SetFlags(log.Ltime | log.Lmsgprefix)
-	log.SetPrefix("[fork-suspend-restore-demo] ")
+	log.SetPrefix("[suspend-restore-demo] ")
 
 	ctx := context.Background()
 
-	client := slicer.NewSlicerClient(socketPath, "", "fork-suspend-restore-demo/1.0", nil)
+	client := slicer.NewSlicerClient(socketPath, "", "suspend-restore-demo/1.0", nil)
 
 	// -------------------------------------------------------------------------
-	// 1. Create a persistent parent VM
+	// 1. Create a persistent VM
 	// -------------------------------------------------------------------------
-	log.Printf("step 1/9: creating persistent VM in host group %q ...", hostGroup)
+	log.Printf("step 1/7: creating persistent VM in host group %q ...", hostGroup)
 
 	createStart := time.Now()
 	node, err := client.CreateVMWithOptions(ctx, hostGroup, slicer.SlicerCreateNodeRequest{
@@ -38,23 +38,23 @@ func main() {
 	if err != nil {
 		fatal("create VM: %v", err)
 	}
-	log.Printf("  parent VM ready  hostname=%s  ip=%s  elapsed=%s",
+	log.Printf("  VM ready  hostname=%s  ip=%s  elapsed=%s",
 		node.Hostname, node.IP, time.Since(createStart).Round(time.Millisecond))
 
-	// Defer cleanup so we always attempt to remove the parent VM.
+	// Defer cleanup so we always remove the VM, even on failure.
 	defer func() {
-		log.Printf("cleanup: deleting parent VM %s ...", node.Hostname)
+		log.Printf("cleanup: deleting VM %s ...", node.Hostname)
 		if _, err := client.DeleteVM(ctx, hostGroup, node.Hostname); err != nil {
-			log.Printf("  WARNING: delete parent VM failed: %v", err)
+			log.Printf("  WARNING: delete VM failed: %v", err)
 		} else {
-			log.Printf("  parent VM deleted.")
+			log.Printf("  VM deleted.")
 		}
 	}()
 
 	// -------------------------------------------------------------------------
-	// 2. Launch a background process on the parent
+	// 2. Launch a background process
 	// -------------------------------------------------------------------------
-	log.Printf("step 2/9: launching background process (sleep 10000) on parent ...")
+	log.Printf("step 2/7: launching background process (sleep 10000) ...")
 
 	bgResp, err := client.ExecBackground(ctx, node.Hostname, slicer.ExecBackgroundRequest{
 		Command: "sleep",
@@ -67,130 +67,79 @@ func main() {
 		bgResp.ExecID, bgResp.PID, bgResp.StartedAt.Format(time.RFC3339))
 
 	// -------------------------------------------------------------------------
-	// 3. Confirm process is running on parent pre-fork
+	// 3. Confirm process is running pre-suspend
 	// -------------------------------------------------------------------------
-	log.Printf("step 3/9: verifying process is running on parent (pre-fork) ...")
+	log.Printf("step 3/7: verifying process is running (pre-suspend) ...")
 
-	preForkInfo, err := client.ExecInfo(ctx, node.Hostname, bgResp.ExecID)
+	preSuspendInfo, err := client.ExecInfo(ctx, node.Hostname, bgResp.ExecID)
 	if err != nil {
-		fatal("ExecInfo (pre-fork): %v", err)
+		fatal("ExecInfo (pre-suspend): %v", err)
 	}
-	printExecInfo("  pre-fork ", preForkInfo)
+	printExecInfo("  pre-suspend ", preSuspendInfo)
 
-	if !preForkInfo.Running {
-		fatal("process is not running before fork — aborting demo")
+	if !preSuspendInfo.Running {
+		fatal("process is not running before suspend — aborting demo")
 	}
 
 	// -------------------------------------------------------------------------
-	// 4. Fork parent → child VM (parent behavior: restore)
+	// 4. Suspend the VM (Firecracker snapshot)
 	// -------------------------------------------------------------------------
-	log.Printf("step 4/9: forking parent VM %s ...", node.Hostname)
-
-	childHostname := node.Hostname + "-child"
-	forkStart := time.Now()
-	forkResp, err := client.ForkVMWithOptions(ctx, node.Hostname, childHostname, slicer.SlicerForkVMOptions{
-		Wait:           slicer.SlicerForkVMWaitAgent,
-		Timeout:        3 * time.Minute,
-		ParentBehavior: slicer.SlicerForkVMParentRestore,
-	})
-	if err != nil {
-		fatal("ForkVMWithOptions: %v", err)
-	}
-	log.Printf("  fork complete  parent=%s  child=%s  elapsed=%s",
-		forkResp.Hostname, forkResp.ChildHostname, time.Since(forkStart).Round(time.Millisecond))
-	log.Printf("  fork status=%s  parent_status=%s  child_status=%s",
-		forkResp.Status, forkResp.ParentStatus, forkResp.ChildStatus)
-
-	// Defer cleanup of child VM.
-	defer func() {
-		log.Printf("cleanup: deleting child VM %s ...", forkResp.ChildHostname)
-		if _, err := client.DeleteVM(ctx, hostGroup, forkResp.ChildHostname); err != nil {
-			log.Printf("  WARNING: delete child VM failed: %v", err)
-		} else {
-			log.Printf("  child VM deleted.")
-		}
-	}()
-
-	// -------------------------------------------------------------------------
-	// 5. Verify process is running on child with same exec_id and pid
-	// -------------------------------------------------------------------------
-	log.Printf("step 5/9: verifying process is running on child (post-fork) ...")
-
-	postForkInfo, err := client.ExecInfo(ctx, forkResp.ChildHostname, bgResp.ExecID)
-	if err != nil {
-		fatal("ExecInfo on child (post-fork): %v", err)
-	}
-	printExecInfo("  post-fork(child) ", postForkInfo)
-
-	// -------------------------------------------------------------------------
-	// 6. Suspend the child VM
-	// -------------------------------------------------------------------------
-	log.Printf("step 6/9: suspending child VM %s ...", forkResp.ChildHostname)
+	log.Printf("step 4/7: suspending VM %s ...", node.Hostname)
 
 	suspendStart := time.Now()
-	if err := client.SuspendVM(ctx, forkResp.ChildHostname); err != nil {
-		fatal("SuspendVM (child): %v", err)
+	if err := client.SuspendVM(ctx, node.Hostname); err != nil {
+		fatal("SuspendVM: %v", err)
 	}
-	log.Printf("  child VM suspended  elapsed=%s", time.Since(suspendStart).Round(time.Millisecond))
+	log.Printf("  VM suspended  elapsed=%s", time.Since(suspendStart).Round(time.Millisecond))
 
 	// -------------------------------------------------------------------------
-	// 7. Restore the child VM from snapshot
+	// 5. Restore the VM from snapshot
 	// -------------------------------------------------------------------------
-	log.Printf("step 7/9: restoring child VM %s from snapshot ...", forkResp.ChildHostname)
+	log.Printf("step 5/7: restoring VM %s from snapshot ...", node.Hostname)
 
 	restoreStart := time.Now()
-	if err := client.RestoreVMWithOptions(ctx, forkResp.ChildHostname, slicer.SlicerRestoreVMOptions{
+	if err := client.RestoreVMWithOptions(ctx, node.Hostname, slicer.SlicerRestoreVMOptions{
 		Wait:    slicer.SlicerRestoreVMWaitAgent,
 		Timeout: 3 * time.Minute,
 	}); err != nil {
-		fatal("RestoreVM (child): %v", err)
+		fatal("RestoreVM: %v", err)
 	}
-	log.Printf("  child VM restored and agent ready  elapsed=%s", time.Since(restoreStart).Round(time.Millisecond))
+	log.Printf("  VM restored and agent ready  elapsed=%s", time.Since(restoreStart).Round(time.Millisecond))
 
 	// -------------------------------------------------------------------------
-	// 8. Verify process is still running on child post-restore
+	// 6. Verify process is still running post-restore
 	// -------------------------------------------------------------------------
-	log.Printf("step 8/9: verifying process still running on child (post-restore) ...")
+	log.Printf("step 6/7: verifying process is still running (post-restore) ...")
 
-	postRestoreInfo, err := client.ExecInfo(ctx, forkResp.ChildHostname, bgResp.ExecID)
+	postRestoreInfo, err := client.ExecInfo(ctx, node.Hostname, bgResp.ExecID)
 	if err != nil {
-		fatal("ExecInfo on child (post-restore): %v", err)
+		fatal("ExecInfo (post-restore): %v", err)
 	}
-	printExecInfo("  post-restore(child) ", postRestoreInfo)
+	printExecInfo("  post-restore", postRestoreInfo)
 
 	// -------------------------------------------------------------------------
-	// 9. Print result
+	// 7. Print result
 	// -------------------------------------------------------------------------
-	log.Printf("step 9/9: evaluating result ...")
+	log.Printf("step 7/7: evaluating result ...")
 	fmt.Println()
 
 	ok := true
-
-	if !postForkInfo.Running {
-		fmt.Printf("FAIL  process is NOT running on child after fork  exec_id=%s\n", bgResp.ExecID)
-		ok = false
-	}
-	if postForkInfo.PID != preForkInfo.PID {
-		fmt.Printf("FAIL  PID changed after fork  parent_pid=%d  child_pid=%d\n",
-			preForkInfo.PID, postForkInfo.PID)
-		ok = false
-	}
 	if !postRestoreInfo.Running {
-		fmt.Printf("FAIL  process is NOT running on child after restore  exec_id=%s\n", bgResp.ExecID)
+		fmt.Printf("FAIL  process is NOT running after restore  exec_id=%s\n", bgResp.ExecID)
 		ok = false
 	}
-	if postRestoreInfo.PID != preForkInfo.PID {
-		fmt.Printf("FAIL  PID changed after child restore  before=%d  after=%d\n",
-			preForkInfo.PID, postRestoreInfo.PID)
+	if postRestoreInfo.PID != preSuspendInfo.PID {
+		fmt.Printf("FAIL  PID changed after restore  before=%d  after=%d\n",
+			preSuspendInfo.PID, postRestoreInfo.PID)
 		ok = false
 	}
 
 	if ok {
-		fmt.Printf("PASS  process survived fork and child suspend/restore\n")
-		fmt.Printf("      exec_id=%s  pid=%d\n", bgResp.ExecID, preForkInfo.PID)
-		fmt.Printf("      pre-fork pid=%d  post-fork(child) pid=%d  post-restore(child) pid=%d  (all match: %v)\n",
-			preForkInfo.PID, postForkInfo.PID, postRestoreInfo.PID,
-			preForkInfo.PID == postForkInfo.PID && postForkInfo.PID == postRestoreInfo.PID)
+		fmt.Printf("PASS  process survived suspend/restore\n")
+		fmt.Printf("      exec_id=%s  pid=%d  running=%v\n",
+			postRestoreInfo.ExecID, postRestoreInfo.PID, postRestoreInfo.Running)
+		fmt.Printf("      pre-suspend pid=%d  post-restore pid=%d  (match: %v)\n",
+			preSuspendInfo.PID, postRestoreInfo.PID, preSuspendInfo.PID == postRestoreInfo.PID)
 	} else {
 		fmt.Println()
 		os.Exit(1)
