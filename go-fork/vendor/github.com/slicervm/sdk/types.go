@@ -1,0 +1,319 @@
+package slicer
+
+import (
+	"math"
+	"net"
+	"strings"
+	"time"
+)
+
+const NonRootUser = uint32(math.MaxUint32)
+
+// SlicerNode represents a node managed by the slicer REST API.
+type SlicerNode struct {
+	Hostname   string    `json:"hostname"`
+	HostGroup  string    `json:"hostgroup,omitempty"`
+	IP         string    `json:"ip"`
+	RamBytes   int64     `json:"ram_bytes,omitempty"` // RAM size in bytes
+	CPUs       int       `json:"cpus,omitempty"`
+	CreatedAt  time.Time `json:"created_at"`
+	Arch       string    `json:"arch,omitempty"`
+	Tags       []string  `json:"tags,omitempty"`
+	Status     string    `json:"status,omitempty"` // "Running", "Paused", or "Stopped"
+	Persistent bool      `json:"persistent,omitempty"`
+}
+
+// SlicerCreateNodeRequest contains parameters for creating a node
+type SlicerCreateNodeRequest struct {
+	RamBytes   int64                          `json:"ram_bytes,omitempty"` // RAM size in bytes (must not exceed host group limit)
+	CPUs       int                            `json:"cpus,omitempty"`      // Number of CPUs (must not exceed host group limit)
+	GPUCount   int                            `json:"gpu_count,omitempty"`
+	Persistent bool                           `json:"persistent,omitempty"`
+	DiskImage  string                         `json:"disk_image,omitempty"`
+	ImportUser string                         `json:"import_user,omitempty"`
+	SSHKeys    []string                       `json:"ssh_keys,omitempty"`
+	Userdata   string                         `json:"userdata,omitempty"`
+	IP         string                         `json:"ip,omitempty"`
+	Tags       []string                       `json:"tags,omitempty"`
+	Secrets    []string                       `json:"secrets,omitempty"`
+	Network    *SlicerCreateNodeNetworkPolicy `json:"network,omitempty"`
+}
+
+// SlicerCreateNodeNetworkPolicy optionally overrides the host group's
+// isolated-network allow/drop firewall lists for this VM launch.
+type SlicerCreateNodeNetworkPolicy struct {
+	Allow []string `json:"allow,omitempty"`
+	Drop  []string `json:"drop,omitempty"`
+}
+
+// SlicerCreateNodeWaitFor controls how far the server should wait before returning.
+type SlicerCreateNodeWaitFor string
+
+const (
+	// SlicerCreateNodeWaitAgent returns once the guest agent is reachable.
+	SlicerCreateNodeWaitAgent SlicerCreateNodeWaitFor = "agent"
+	// SlicerCreateNodeWaitUserdata returns once agent readiness and userdata completion are observed.
+	SlicerCreateNodeWaitUserdata SlicerCreateNodeWaitFor = "userdata"
+)
+
+// SlicerCreateNodeOptions allows typed create query params.
+type SlicerCreateNodeOptions struct {
+	// Wait controls server-side readiness waiting (agent/userdata). Empty means no wait.
+	Wait SlicerCreateNodeWaitFor `json:"-"`
+	// Timeout is optional wait timeout when Wait is set. Parsed as Go duration.
+	Timeout time.Duration `json:"-"`
+}
+
+// SlicerRestoreVMWaitFor controls server-side readiness waiting for restore.
+// Userdata is intentionally not exposed here: snapshot resume returns to a
+// guest that has already booted, so the userdata-ran sentinel is irrelevant.
+type SlicerRestoreVMWaitFor string
+
+const (
+	SlicerRestoreVMWaitNone  SlicerRestoreVMWaitFor = ""
+	SlicerRestoreVMWaitAgent SlicerRestoreVMWaitFor = "agent"
+)
+
+// SlicerRestoreVMOptions mirrors SlicerCreateNodeOptions for the /vm/{h}/restore
+// endpoint.
+type SlicerRestoreVMOptions struct {
+	// Wait controls server-side readiness waiting. Empty means no wait.
+	Wait SlicerRestoreVMWaitFor `json:"-"`
+	// Timeout is optional wait timeout when Wait is set.
+	Timeout time.Duration `json:"-"`
+}
+
+// SlicerForkVMWaitFor controls server-side readiness waiting for fork.
+type SlicerForkVMWaitFor string
+
+const (
+	SlicerForkVMWaitNone  SlicerForkVMWaitFor = ""
+	SlicerForkVMWaitAgent SlicerForkVMWaitFor = "agent"
+)
+
+type SlicerForkVMParentBehavior string
+
+const (
+	SlicerForkVMParentRestore SlicerForkVMParentBehavior = "restore"
+	SlicerForkVMParentSuspend SlicerForkVMParentBehavior = "suspend"
+)
+
+// SlicerForkVMOptions mirrors restore wait semantics for /vm/{h}/fork.
+type SlicerForkVMOptions struct {
+	Wait           SlicerForkVMWaitFor        `json:"-"`
+	Timeout        time.Duration              `json:"-"`
+	ParentBehavior SlicerForkVMParentBehavior `json:"-"`
+}
+
+type SlicerForkVMResponse struct {
+	Hostname       string `json:"hostname"`
+	ChildHostname  string `json:"child_hostname"`
+	Status         string `json:"status"`
+	ParentBehavior string `json:"parent_behavior,omitempty"`
+	ParentStatus   string `json:"parent_status,omitempty"`
+	ChildStatus    string `json:"child_status,omitempty"`
+}
+
+// MB converts megabytes to bytes
+func MiB(mb int64) int64 {
+	return mb * 1024 * 1024
+}
+
+// GB converts gigabytes to bytes
+func GiB(gb int64) int64 {
+	return gb * 1024 * 1024 * 1024
+}
+
+// SlicerCreateNodeResponse is the response from the REST API when creating a node.
+type SlicerCreateNodeResponse struct {
+	///{"hostname":"api-1","ip":"192.168.137.2/24","created_at":"2025-11-14T13:28:34.218182826Z"}
+
+	Hostname  string    `json:"hostname"`
+	HostGroup string    `json:"hostgroup,omitempty"`
+	IP        string    `json:"ip"`
+	CreatedAt time.Time `json:"created_at"`
+	Arch      string    `json:"arch,omitempty"`
+}
+
+func (n *SlicerCreateNodeResponse) IPAddress() net.IP {
+	if strings.Contains(n.IP, "/") {
+		ip, _, _ := net.ParseCIDR(n.IP)
+		return ip
+	}
+	return net.ParseIP(n.IP)
+}
+
+// SlicerHostGroup represents a host group from the /hostgroup endpoint.
+type SlicerHostGroup struct {
+	Name     string `json:"name,omitempty"`
+	Count    int    `json:"count,omitempty"`
+	RamBytes int64  `json:"ram_bytes,omitempty"` // RAM size in bytes
+	CPUs     int    `json:"cpus,omitempty"`
+	Arch     string `json:"arch,omitempty"`
+	GPUCount int    `json:"gpu_count,omitempty"`
+}
+
+// ExecWriteResult represents output from commands executing within a microVM.
+type SlicerExecWriteResult struct {
+	Timestamp time.Time `json:"timestamp,omitempty,omitzero"`
+	Type      string    `json:"type,omitempty"`
+	Pid       int       `json:"pid,omitempty"`
+	Encoding  string    `json:"encoding,omitempty"`
+	Data      string    `json:"data,omitempty"`
+	StartedAt time.Time `json:"started_at,omitempty,omitzero"`
+	EndedAt   time.Time `json:"ended_at,omitempty,omitzero"`
+	Signal    string    `json:"signal,omitempty"`
+	Stdout    string    `json:"stdout,omitempty"`
+	Stderr    string    `json:"stderr,omitempty"`
+	ExitCode  int       `json:"exit_code"`
+	Error     string    `json:"error,omitempty"`
+
+	// Background-exec extensions. The foreground /exec streaming API never sets
+	// these; they are emitted by the background-exec log stream.
+	ID            uint64 `json:"id,omitempty"`
+	DroppedBytes  int64  `json:"dropped_bytes,omitempty"`
+	DroppedFrames int    `json:"dropped_frames,omitempty"`
+	Message       string `json:"message,omitempty"`
+}
+
+type ExecResult struct {
+	Stdout    string    `json:"stdout,omitempty"`
+	Stderr    string    `json:"stderr,omitempty"`
+	Encoding  string    `json:"encoding,omitempty"`
+	Pid       int       `json:"pid,omitempty"`
+	StartedAt time.Time `json:"started_at,omitempty,omitzero"`
+	EndedAt   time.Time `json:"ended_at,omitempty,omitzero"`
+	Signal    string    `json:"signal,omitempty"`
+	ExitCode  int       `json:"exit_code"`
+	Error     string    `json:"error,omitempty"`
+}
+
+// SlicerExecRequest contains parameters for invoking a command
+// within a VM.
+type SlicerExecRequest struct {
+	Command     string   `json:"command,omitempty"`
+	Args        []string `json:"args,omitempty"`
+	Env         []string `json:"env,omitempty"`
+	UID         uint32   `json:"uid,omitempty"`
+	GID         uint32   `json:"gid,omitempty"`
+	Stdin       bool     `json:"stdin,omitempty"`
+	Stdout      bool     `json:"stdout,omitempty"`
+	Stderr      bool     `json:"stderr,omitempty"`
+	Stdio       string   `json:"stdio,omitempty"`
+	Shell       string   `json:"shell,omitempty"`
+	Cwd         string   `json:"cwd,omitempty"`
+	Permissions string   `json:"permissions,omitempty"`
+}
+
+// SlicerCpRequest contains parameters for copying files to/from a VM
+type SlicerCpRequest struct {
+	VM   string // VM name
+	Path string // Path on the VM
+}
+
+// SlicerFSInfo represents file system entry metadata returned by VM fs endpoints.
+type SlicerFSInfo struct {
+	Name  string    `json:"name"`
+	Type  string    `json:"type"`
+	Size  int64     `json:"size"`
+	Mtime time.Time `json:"mtime"`
+	Mode  string    `json:"mode"`
+}
+
+// SlicerFSMkdirRequest contains parameters for mkdir on a VM.
+type SlicerFSMkdirRequest struct {
+	Path      string `json:"path"`
+	Recursive bool   `json:"recursive,omitempty"`
+	Mode      string `json:"mode,omitempty"`
+}
+
+// SlicerNodeStat represents stats for a VM node
+type SlicerNodeStat struct {
+	Hostname  string          `json:"hostname"`
+	IP        string          `json:"ip"`
+	CreatedAt time.Time       `json:"created_at"`
+	Snapshot  *SlicerSnapshot `json:"snapshot"`
+	Error     string          `json:"error"`
+}
+
+// SlicerSnapshot represents a snapshot of VM metrics
+type SlicerSnapshot struct {
+	Hostname             string    `json:"hostname"`
+	Arch                 string    `json:"arch"`
+	Timestamp            time.Time `json:"timestamp"`
+	Uptime               string    `json:"uptime"`
+	TotalCPUS            int       `json:"totalCpus"`
+	TotalMemory          uint64    `json:"totalMemory"`
+	MemoryUsed           uint64    `json:"memoryUsed"`
+	MemoryAvailable      uint64    `json:"memoryAvailable"`
+	MemoryUsedPercent    float64   `json:"memoryUsedPercent"`
+	LoadAvg1             float64   `json:"loadAvg1"`
+	LoadAvg5             float64   `json:"loadAvg5"`
+	LoadAvg15            float64   `json:"loadAvg15"`
+	DiskReadTotal        float64   `json:"diskReadTotal"`
+	DiskWriteTotal       float64   `json:"diskWriteTotal"`
+	NetworkReadTotal     float64   `json:"networkReadTotal"`
+	NetworkWriteTotal    float64   `json:"networkWriteTotal"`
+	DiskIOInflight       int64     `json:"diskIOInflight"`
+	OpenConnections      int64     `json:"openConnections"`
+	OpenFiles            int64     `json:"openFiles"`
+	Entropy              int64     `json:"entropy"`
+	DiskSpaceTotal       uint64    `json:"diskSpaceTotal"`
+	DiskSpaceUsed        uint64    `json:"diskSpaceUsed"`
+	DiskSpaceFree        uint64    `json:"diskSpaceFree"`
+	DiskSpaceUsedPercent float64   `json:"diskSpaceUsedPercent"`
+}
+
+// SlicerLogsResponse represents the response from the logs endpoint
+type SlicerLogsResponse struct {
+	Hostname string `json:"hostname"`
+	Lines    int    `json:"lines"`
+	Content  string `json:"content"`
+}
+
+// SlicerDeleteResponse represents the response from the delete endpoint
+type SlicerDeleteResponse struct {
+	Message     string `json:"message"`
+	DiskRemoved string `json:"disk_removed"`
+	Error       string `json:"error"`
+}
+
+type SlicerAgentHealthResponse struct {
+	// Hostname is the hostname of the agent
+	Hostname string `json:"hostname,omitempty"`
+
+	// Uptime is the uptime of the agent
+	AgentUptime time.Duration `json:"agent_uptime,omitempty"`
+
+	// AgentVersion is the version of the agent
+	AgentVersion string `json:"agent_version,omitempty"`
+
+	// SystemUptime is the uptime of the system
+	SystemUptime time.Duration `json:"system_uptime,omitempty"`
+
+	// UserdataRan indicates whether the user data script has completed executing
+	UserdataRan bool `json:"userdata_ran,omitempty"`
+}
+
+// SlicerShutdownRequest contains parameters for shutting down or rebooting a VM.
+// Action can be "shutdown" (default) to halt the VM or "reboot" to restart it.
+type SlicerShutdownRequest struct {
+	// Action specifies the shutdown action: "shutdown" (halt) or "reboot" (restart).
+	// If empty, defaults to "shutdown".
+	Action string `json:"action,omitempty"`
+}
+
+// SlicerInfo represents version and server information from the /info endpoint
+type SlicerInfo struct {
+	// Version is the version of the slicer server
+	Version string `json:"version,omitempty"`
+
+	// GitCommit is the git commit hash of the slicer server
+	GitCommit string `json:"git_commit,omitempty"`
+
+	// Platform indicates the server operating system (runtime.GOOS).
+	Platform string `json:"platform,omitempty"`
+
+	// Arch is the server architecture (runtime.GOARCH).
+	Arch string `json:"arch,omitempty"`
+}
